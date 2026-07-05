@@ -154,7 +154,7 @@ jobs:
       - name: Compilar instalador
         shell: pwsh
         run: |
-          "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" relogio.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" relogio.iss
 
       - name: Upload executável (Windows)
         uses: actions/upload-artifact@v4
