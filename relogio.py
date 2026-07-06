@@ -6,7 +6,7 @@ Funcionalidades: Relógio, Alarme, Temporizador, Cronômetro, Calendário com Ev
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 import threading
 import time
 import subprocess
@@ -16,6 +16,9 @@ import platform
 import calendar
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
+
+import persistence
+import assistant
 
 try:
     import requests
@@ -82,6 +85,11 @@ timer_seconds     = 0
 timer_thread      = None
 timer_stop_event  = threading.Event()
 
+time_format_24h   = True
+show_seconds      = True
+beep_sound        = "default"
+wakeword_enabled  = True
+
 stopwatch_running = False
 stopwatch_elapsed = 0.0
 stopwatch_thread  = None
@@ -109,12 +117,20 @@ else:
     WINSOUND_OK = False
 
 
-def _beep_linux():
-    """Toca um beep gerando PCM RAW e enviando para aplay (Linux)."""
+BEEP_SOUND_OPTIONS = [
+    ("Padrão", "default"),
+    ("Curto", "short"),
+    ("Longo", "long"),
+    ("Duplo", "double"),
+    ("Ascendente", "ascending"),
+]
+BEEP_SOUND_MAP = {label: value for label, value in BEEP_SOUND_OPTIONS}
+BEEP_SOUND_LABELS = [label for label, _ in BEEP_SOUND_OPTIONS]
+
+
+def _beep_linux_tone(freq, duration):
     try:
         sample_rate = 44100
-        duration    = 0.6
-        freq        = 880
         import struct, math
         n_samples = int(sample_rate * duration)
         data = bytes()
@@ -130,25 +146,62 @@ def _beep_linux():
         pass
 
 
-def _beep_windows():
-    """Toca um beep usando winsound (Windows)."""
+def _beep_windows_tone(freq, duration):
     try:
-        winsound.Beep(880, 600)  # frequência 880Hz, 600ms — igual ao som do Linux
+        winsound.Beep(freq, int(duration * 1000))
     except Exception:
         try:
-            # Fallback: som de sistema padrão, caso Beep() falhe (ex: sem alto-falante PC)
             winsound.MessageBeep(winsound.MB_ICONASTERISK)
         except Exception:
             pass
 
 
+def play_beep_variant(sound_name):
+    # If sound_name is a path to a file, try to play it
+    try:
+        if isinstance(sound_name, str) and os.path.isfile(sound_name):
+            if IS_WINDOWS and WINSOUND_OK:
+                try:
+                    winsound.PlaySound(sound_name, winsound.SND_FILENAME | winsound.SND_ASYNC)
+                    return
+                except Exception:
+                    pass
+            # Try common Linux players non-blocking
+            for player in ("aplay", "paplay", "ffplay", "play"):
+                try:
+                    subprocess.Popen([player, sound_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return
+                except Exception:
+                    continue
+
+    except Exception:
+        pass
+
+    # Fallback to synthesized tones
+    if sound_name == "short":
+        patterns = [(880, 0.18)]
+    elif sound_name == "long":
+        patterns = [(880, 0.9)]
+    elif sound_name == "double":
+        patterns = [(880, 0.18), (880, 0.18)]
+    elif sound_name == "ascending":
+        patterns = [(520, 0.12), (660, 0.12), (880, 0.16)]
+    else:
+        patterns = [(880, 0.6)]
+
+    for idx, (freq, duration) in enumerate(patterns):
+        if IS_WINDOWS and WINSOUND_OK:
+            _beep_windows_tone(freq, duration)
+        else:
+            _beep_linux_tone(freq, duration)
+        if idx < len(patterns) - 1:
+            time.sleep(0.12)
+
+
 def beep():
     """Toca um beep — usa winsound no Windows e aplay no Linux."""
     def _play():
-        if IS_WINDOWS and WINSOUND_OK:
-            _beep_windows()
-        else:
-            _beep_linux()
+        play_beep_variant(beep_sound)
     threading.Thread(target=_play, daemon=True).start()
 
 
@@ -185,6 +238,13 @@ def validate_date(day, month, year):
 
 
 tray_icon = None
+voice_button = None
+settings_window = None
+settings_beep_option_var = None
+settings_beep_path_var = None
+settings_time_format_var = None
+settings_show_seconds_var = None
+settings_wakeword_var = None
 
 
 def resource_path(filename):
@@ -194,22 +254,270 @@ def resource_path(filename):
     return os.path.join(base, filename)
 
 
-def make_tray_image():
-    """Carrega o ícone fixo do relógio para a bandeja do sistema.
-    Se o ficheiro não existir por algum motivo, desenha um ícone simples
-    como último recurso, para o programa nunca falhar por causa disto."""
+def set_status_and_speak(msg, color=ACCENT):
+    set_status(msg, color)
+    assistant.speak(msg)
+
+
+def save_config_state():
     try:
-        return Image.open(resource_path("icon.png")).convert("RGBA")
+        persistence.save_config(alarm_time, time_format_24h, show_seconds, beep_sound, wakeword_enabled)
     except Exception:
-        size = 64
-        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(img)
-        draw.ellipse((4, 4, size - 4, size - 4), fill=(10, 10, 10, 255),
-                     outline=(0, 229, 255, 255), width=4)
-        cx, cy = size // 2, size // 2
-        draw.line((cx, cy, cx, cy - 18), fill=(0, 229, 255, 255), width=3)
-        draw.line((cx, cy, cx + 12, cy + 6), fill=(0, 229, 255, 255), width=3)
-        return img
+        pass
+
+
+def save_agenda_state():
+    with state_lock:
+        try:
+            persistence.save_agenda(calendar_events, mundial_auto_ids, event_id_counter[0])
+        except Exception:
+            pass
+
+
+def load_saved_state():
+    global alarm_time, calendar_events, mundial_auto_ids, event_id_counter
+    global time_format_24h, show_seconds
+    config = persistence.load_config()
+    alarm_time = config.get("alarm_time")
+    time_format_24h = config.get("time_format_24h", True)
+    show_seconds = config.get("show_seconds", True)
+    global beep_sound
+    beep_sound = config.get("beep_sound", "default")
+    global wakeword_enabled
+    wakeword_enabled = config.get("wakeword_enabled", True)
+    agenda = persistence.load_agenda()
+    with state_lock:
+        calendar_events[:] = agenda.get("calendar_events", [])
+        mundial_auto_ids.clear()
+        mundial_auto_ids.update(agenda.get("mundial_auto_ids", []))
+        event_id_counter[0] = max(agenda.get("event_id_counter", 0), event_id_counter[0])
+
+
+def format_clock(now):
+    if show_seconds:
+        if time_format_24h:
+            return now.strftime("%H:%M:%S")
+        return now.strftime("%I:%M:%S %p")
+    if time_format_24h:
+        return now.strftime("%H:%M")
+    return now.strftime("%I:%M %p")
+
+
+def refresh_clock_display():
+    now = datetime.now()
+    clock_var.set(format_clock(now))
+
+
+def apply_settings():
+    global time_format_24h, show_seconds, wakeword_enabled
+    if settings_time_format_var is None or settings_show_seconds_var is None or settings_wakeword_var is None:
+        return
+    time_format_24h = settings_time_format_var.get()
+    show_seconds = settings_show_seconds_var.get()
+    # wakeword
+    prev = wakeword_enabled
+    wakeword_enabled = bool(settings_wakeword_var.get())
+    try:
+        if wakeword_enabled and not prev:
+            assistant.start_wakeword_listener(lambda: root.after(0, start_voice_assistant_from_wake))
+        elif not wakeword_enabled and prev:
+            assistant.stop_wakeword_listener()
+    except Exception:
+        pass
+    save_config_state()
+    refresh_clock_display()
+    set_status("✓ Configurações atualizadas", ACCENT)
+
+
+def open_settings_dialog():
+    global settings_window, settings_time_format_var, settings_show_seconds_var
+    if settings_window is not None and tk.Toplevel.winfo_exists(settings_window):
+        settings_window.lift()
+        return
+
+    settings_window = tk.Toplevel(root)
+    settings_window.title("Configurações")
+    settings_window.configure(bg=BG)
+    settings_window.resizable(False, False)
+    settings_window.grab_set()
+
+    frame_inner = tk.Frame(settings_window, bg=BG, padx=12, pady=12)
+    frame_inner.pack(fill=tk.BOTH, expand=True)
+
+    settings_time_format_var = tk.BooleanVar(value=time_format_24h)
+    settings_show_seconds_var = tk.BooleanVar(value=show_seconds)
+    # beep settings
+    global settings_beep_option_var, settings_beep_path_var
+    settings_beep_option_var = tk.StringVar(value=beep_sound if beep_sound in BEEP_SOUND_MAP.values() else "custom")
+    settings_beep_path_var = tk.StringVar(value=beep_sound if beep_sound not in BEEP_SOUND_MAP.values() else "")
+
+    tk.Label(frame_inner, text="Formato de hora", font=FONT_BIG,
+             bg=BG, fg=TEXT).pack(anchor="w", pady=(0, 8))
+
+    tk.Radiobutton(
+        frame_inner,
+        text="24 horas",
+        variable=settings_time_format_var,
+        value=True,
+        font=FONT_LABEL,
+        bg=BG,
+        fg=TEXT,
+        selectcolor=BG2,
+        activebackground=BG,
+        activeforeground=TEXT,
+        command=apply_settings,
+    ).pack(anchor="w", pady=2)
+
+    tk.Radiobutton(
+        frame_inner,
+        text="12 horas",
+        variable=settings_time_format_var,
+        value=False,
+        font=FONT_LABEL,
+        bg=BG,
+        fg=TEXT,
+        selectcolor=BG2,
+        activebackground=BG,
+        activeforeground=TEXT,
+        command=apply_settings,
+    ).pack(anchor="w", pady=2)
+
+    tk.Checkbutton(
+        frame_inner,
+        text="Mostrar segundos",
+        variable=settings_show_seconds_var,
+        font=FONT_LABEL,
+        bg=BG,
+        fg=TEXT,
+        selectcolor=BG2,
+        activebackground=BG,
+        activeforeground=TEXT,
+        command=apply_settings,
+    ).pack(anchor="w", pady=(10, 2))
+
+    # Wakeword enable/disable
+    global settings_wakeword_var
+    settings_wakeword_var = tk.BooleanVar(value=wakeword_enabled)
+    tk.Checkbutton(
+        frame_inner,
+        text="Ativar escuta em 2.º plano",
+        variable=settings_wakeword_var,
+        font=FONT_LABEL,
+        bg=BG,
+        fg=TEXT,
+        selectcolor=BG2,
+        activebackground=BG,
+        activeforeground=TEXT,
+        command=apply_settings,
+    ).pack(anchor="w", pady=(6, 2))
+
+    sep(frame_inner)
+    tk.Label(frame_inner, text="Som do beep", font=FONT_BIG, bg=BG, fg=TEXT).pack(anchor="w", pady=(8, 6))
+    # Radio options for built-in sounds
+    for label, val in BEEP_SOUND_OPTIONS:
+        tk.Radiobutton(
+            frame_inner,
+            text=label,
+            variable=settings_beep_option_var,
+            value=val,
+            font=FONT_LABEL,
+            bg=BG,
+            fg=TEXT,
+            selectcolor=BG2,
+            activebackground=BG,
+            activeforeground=TEXT,
+            command=lambda: apply_beep_selection(False),
+        ).pack(anchor="w", pady=2)
+
+    # Custom file selection
+    custom_frame = tk.Frame(frame_inner, bg=BG)
+    tk.Entry(custom_frame, textvariable=settings_beep_path_var, width=28,
+             font=FONT_SMALL, bg=BG3, fg=TEXT).pack(side=tk.LEFT, padx=(0,6))
+    tk.Button(custom_frame, text="Escolher...", command=lambda: choose_beep_file(),
+              font=FONT_SMALL, bg=BG2, fg=TEXT).pack(side=tk.LEFT)
+    custom_frame.pack(anchor="w", pady=(6,0))
+
+    btn(frame_inner, "SALVAR", lambda: [apply_settings(), settings_window.destroy()], ACCENT).pack(pady=(14, 0))
+
+def choose_beep_file():
+    global settings_beep_path_var, settings_beep_option_var
+    fp = filedialog.askopenfilename(title="Escolha um ficheiro de som", filetypes=[("WAV files","*.wav;*.WAV;*.mp3;*.ogg;*.flac"), ("All files","*")])
+    if fp:
+        settings_beep_path_var.set(fp)
+        settings_beep_option_var.set("custom")
+        apply_beep_selection(True)
+
+def apply_beep_selection(save_and_update=True):
+    global beep_sound
+    opt = settings_beep_option_var.get()
+    if opt == "custom":
+        path = settings_beep_path_var.get().strip()
+        if path and os.path.isfile(path):
+            beep_sound = path
+        else:
+            beep_sound = "default"
+    else:
+        beep_sound = opt
+    if save_and_update:
+        save_config_state()
+        set_status("✓ Som de beep atualizado", ACCENT)
+
+
+def set_voice_button_state(active):
+    if voice_button is None:
+        return
+    if active:
+        voice_button.config(bg=ORANGE, fg=BG, text="🎙 ESCUTANDO")
+    else:
+        voice_button.config(bg=ACCENT2, fg=TEXT, text="🎙 VOZ")
+
+
+def start_voice_assistant():
+    def _run():
+        root.after(0, lambda: set_voice_button_state(True))
+        root.after(0, lambda: set_status("🎙 Ouvindo comando...", ACCENT2))
+        beep()
+        try:
+            text, error = assistant.listen_and_parse()
+            if error:
+                set_status_and_speak(error, ORANGE)
+                return
+            response, _ = assistant.process_voice_command(text, {
+                "stop_alarm": stop_alarm,
+                "stop_timer": stop_timer,
+                "start_stopwatch": start_stopwatch,
+                "pause_stopwatch": pause_stopwatch,
+                "refresh_mundial": lambda: refresh_mundial_offset(0),
+                "add_event_from_voice": add_event_from_voice,
+            })
+            set_status_and_speak(response, ACCENT2)
+        finally:
+            root.after(0, lambda: set_voice_button_state(False))
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def start_voice_assistant_from_wake():
+    def _run():
+        root.after(0, lambda: set_voice_button_state(True))
+        root.after(0, lambda: set_status("🎙 Assistente ativado", ACCENT2))
+        assistant.speak("Assistente ativado")
+        try:
+            text, error = assistant.listen_and_parse()
+            if error:
+                set_status_and_speak(error, ORANGE)
+                return
+            response, _ = assistant.process_voice_command(text, {
+                "stop_alarm": stop_alarm,
+                "stop_timer": stop_timer,
+                "start_stopwatch": start_stopwatch,
+                "pause_stopwatch": pause_stopwatch,
+                "refresh_mundial": lambda: refresh_mundial_offset(0),
+                "add_event_from_voice": add_event_from_voice,
+            })
+            set_status_and_speak(response, ACCENT2)
+        finally:
+            root.after(0, lambda: set_voice_button_state(False))
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def show_window(icon=None, item=None):
@@ -219,6 +527,10 @@ def show_window(icon=None, item=None):
 def quit_app(icon=None, item=None):
     if tray_icon:
         tray_icon.stop()
+    try:
+        assistant.stop_wakeword_listener()
+    except Exception:
+        pass
     root.after(0, root.destroy)
     os._exit(0)
 
@@ -330,6 +642,8 @@ def auto_schedule_mundial(jogos, target_date):
             calendar_events.append(ev)
             mundial_auto_ids.add(j["id"])
             added += 1
+    if added:
+        save_agenda_state()
     return added
 
 
@@ -379,7 +693,7 @@ def refresh_mundial_offset(days_offset=0):
 def update_clock():
     while True:
         now = datetime.now()
-        clock_var.set(now.strftime("%H:%M:%S"))
+        clock_var.set(format_clock(now))
         date_var.set(now.strftime("%a, %d %b %Y"))
         check_alarm(now)
         check_calendar_events(now)
@@ -426,6 +740,7 @@ def set_alarm():
     alarm_time   = val
     alarm_active = False
     alarm_stop_event.set()
+    save_config_state()
     set_status(f"✓ Alarme definido: {alarm_time}", GREEN)
 
 
@@ -434,6 +749,7 @@ def stop_alarm():
     alarm_active = False
     alarm_time   = None
     alarm_stop_event.set()
+    save_config_state()
     clock_label.config(fg=ACCENT)
     set_status("Alarme parado.", TEXT_DIM)
 
@@ -548,9 +864,31 @@ def add_event():
             "triggered": False,
         }
         calendar_events.append(ev)
+        save_agenda_state()
     refresh_event_list()
     set_status(f"✓ Evento '{label}' adicionado em {cal_selected_date.strftime('%d/%m/%Y')}", GREEN)
     cal_label.delete(0, tk.END)
+
+
+def add_event_from_voice(time_str, label):
+    global cal_selected_date
+    cal_selected_date = date.today()
+    if not validate_hhmm(time_str):
+        set_status("⚠  Hora inválida para evento de voz.", ORANGE)
+        return
+
+    with state_lock:
+        event_id_counter[0] += 1
+        ev = {
+            "id":        event_id_counter[0],
+            "date":      cal_selected_date,
+            "time_str":  time_str,
+            "label":     label,
+            "triggered": False,
+        }
+        calendar_events.append(ev)
+        save_agenda_state()
+    refresh_event_list()
 
 
 def remove_selected_event():
@@ -567,6 +905,7 @@ def remove_selected_event():
             sdb_id = ev.get("sportsdb_id")
             if sdb_id is not None:
                 mundial_auto_ids.discard(sdb_id)
+            save_agenda_state()
         else:
             ev = None
     if ev is not None:
@@ -719,6 +1058,9 @@ def build_clock_tab(tab):
     alarm_entry.pack(side=tk.LEFT, padx=4)
     btn(f, "DEFINIR",  set_alarm,  ACCENT).pack(side=tk.LEFT, padx=4)
     btn(f, "PARAR",    stop_alarm, RED).pack(side=tk.LEFT, padx=4)
+    global voice_button
+    voice_button = btn(f, "🎙 VOZ",   start_voice_assistant, ACCENT2)
+    voice_button.pack(side=tk.LEFT, padx=4)
     f.pack(pady=6)
 
 
@@ -974,6 +1316,24 @@ def btn(parent, text, command, color=ACCENT):
     )
 
 
+def icon_button(parent, text, command, color=ACCENT):
+    return tk.Button(
+        parent,
+        text=text,
+        command=command,
+        font=("Courier New", 12, "bold"),
+        bg=BG3,
+        fg=color,
+        activebackground=BG2,
+        activeforeground=color,
+        relief=tk.FLAT,
+        bd=0,
+        padx=6,
+        pady=4,
+        cursor="hand2",
+    )
+
+
 # ───────────────────────────────── MAIN ───────────────────────────────────────
 def main():
     global root, status_var, status_label
@@ -982,7 +1342,8 @@ def main():
     root.title("RELÓGIO")
     root.configure(bg=BG)
     root.geometry("520x660")
-    root.resizable(False, False)
+    root.minsize(520, 660)
+    root.resizable(True, True)
     root.option_add("*tearOff", False)
 
     # Ícone da janela (barra de título / barra de tarefas)
@@ -1025,7 +1386,10 @@ def main():
         notebook.add(t, text=f"  {name}  ")
         tabs[name] = t
 
+    load_saved_state()
     build_clock_tab(tabs["Relógio"])
+    if alarm_time:
+        alarm_entry.insert(0, alarm_time)
     build_timer_tab(tabs["Timer"])
     build_stopwatch_tab(tabs["Cronômetro"])
     build_calendar_tab(tabs["Calendário"])
@@ -1053,12 +1417,23 @@ def main():
     if REQUESTS_OK:
         threading.Thread(target=mundial_watcher_loop, daemon=True).start()
 
+    # ── Wakeword listener: ativa assistente por frase-chave mesmo em segundo plano
+    try:
+        if wakeword_enabled:
+            assistant.start_wakeword_listener(lambda: root.after(0, start_voice_assistant_from_wake))
+    except Exception:
+        pass
+
     # ── Bandeja do sistema: ao fechar a janela, esconde em vez de terminar ──
     root.protocol("WM_DELETE_WINDOW", hide_to_tray)
     if TRAY_OK:
         threading.Thread(target=start_tray_icon, daemon=True).start()
     else:
         set_status("ℹ Bandeja do sistema indisponível neste ambiente.", TEXT_DIM)
+
+    settings_btn_frame = tk.Frame(root, bg=BG)
+    settings_btn_frame.pack(fill=tk.X, side=tk.BOTTOM, anchor="sw", padx=8, pady=4)
+    icon_button(settings_btn_frame, "⚙", open_settings_dialog, ACCENT).pack(side=tk.LEFT)
 
     root.mainloop()
 

@@ -5,6 +5,10 @@ pyinstaller==6.10.0
 requests==2.32.3
 pystray==0.19.5
 pillow==11.0.0
+pyttsx3==2.90
+SpeechRecognition==3.10.4
+sounddevice==0.4.6
+numpy==1.26.4
 
 # Necessário apenas no Linux (backend X11 do pystray para a bandeja do sistema)
 python-xlib==0.33; sys_platform == "linux"

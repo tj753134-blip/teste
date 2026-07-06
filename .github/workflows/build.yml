@@ -24,6 +24,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Instalar dependências de áudio (espeak, PortAudio)
+        run: sudo apt-get update && sudo apt-get install -y alsa-utils espeak portaudio19-dev
+
       - name: Gerar ícones
         run: python gen_icon.py
 
@@ -33,7 +36,8 @@ jobs:
             --add-data "icon.png:." \
             --add-data "icon_64.png:." \
             --hidden-import=pystray._xorg \
-            --hidden-import=PIL._tkinter_finder
+            --hidden-import=PIL._tkinter_finder \
+            --hidden-import=pyttsx3.drivers
 
       - name: Montar pacote .deb
         run: |
@@ -66,6 +70,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: Utilizador <utilizador@example.com>
+          Depends: espeak, libasound2, libportaudio2
           Description: Relógio com alarme, temporizador, cronômetro e calendário
            Aplicação de secretária com tema escuro: relógio, alarme, temporizador,
            cronómetro, calendário de eventos e relógio mundial.
@@ -113,7 +118,8 @@ jobs:
           pyinstaller --onefile --name relogio --windowed relogio.py \
             --icon=icon.ico \
             --add-data "icon.png;." \
-            --add-data "icon_64.png;."
+            --add-data "icon_64.png;." \
+            --hidden-import=pyttsx3.drivers
 
       - name: Instalar Inno Setup
         run: choco install innosetup -y
