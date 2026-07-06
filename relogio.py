@@ -89,6 +89,7 @@ time_format_24h   = True
 show_seconds      = True
 beep_sound        = "default"
 wakeword_enabled  = True
+mic_permission    = None  # None = nunca perguntado; True/False = já decidido pelo usuário
 
 stopwatch_running = False
 stopwatch_elapsed = 0.0
@@ -245,6 +246,7 @@ settings_beep_path_var = None
 settings_time_format_var = None
 settings_show_seconds_var = None
 settings_wakeword_var = None
+settings_mic_var = None
 
 
 def resource_path(filename):
@@ -261,7 +263,8 @@ def set_status_and_speak(msg, color=ACCENT):
 
 def save_config_state():
     try:
-        persistence.save_config(alarm_time, time_format_24h, show_seconds, beep_sound, wakeword_enabled)
+        persistence.save_config(alarm_time, time_format_24h, show_seconds, beep_sound,
+                                 wakeword_enabled, mic_permission)
     except Exception:
         pass
 
@@ -285,12 +288,77 @@ def load_saved_state():
     beep_sound = config.get("beep_sound", "default")
     global wakeword_enabled
     wakeword_enabled = config.get("wakeword_enabled", True)
+    global mic_permission
+    mic_permission = config.get("mic_permission", None)
     agenda = persistence.load_agenda()
     with state_lock:
         calendar_events[:] = agenda.get("calendar_events", [])
         mundial_auto_ids.clear()
         mundial_auto_ids.update(agenda.get("mundial_auto_ids", []))
         event_id_counter[0] = max(agenda.get("event_id_counter", 0), event_id_counter[0])
+
+
+# ────────────────────────── PERMISSÃO DO MICROFONE ────────────────────────────
+# O Windows/Linux não mostram um pop-up de permissão automático para programas
+# de secretária (isso só existe em apps de loja/celular/navegador). Por isso o
+# próprio programa pergunta uma vez, guarda a escolha, e só liga o microfone
+# se o usuário tiver aceitado.
+MIC_EXPLANATION = (
+    "Este programa quer aceder ao microfone para ativar o assistente de voz "
+    "(comandos falados e escuta da palavra de ativação).\n\nPermitir o uso do microfone?"
+)
+
+
+def request_mic_permission():
+    """Pergunta ao usuário (se ainda não foi perguntado) e devolve True/False.
+    A resposta fica guardada — não volta a perguntar sozinho depois disso."""
+    global mic_permission
+    granted = messagebox.askyesno("Permissão de microfone", MIC_EXPLANATION)
+    mic_permission = bool(granted)
+    save_config_state()
+    if settings_mic_var is not None:
+        try:
+            settings_mic_var.set(mic_permission)
+        except Exception:
+            pass
+    if granted:
+        set_status("🎙 Microfone autorizado.", GREEN)
+    else:
+        set_status("🎙 Microfone não autorizado. Pode ativar depois em Configurações.", TEXT_DIM)
+    return granted
+
+
+def mic_access_allowed():
+    """Gate central: chame isto antes de qualquer código que ligue o microfone.
+    - Ainda não perguntado (None) -> pergunta agora.
+    - Já autorizado (True) -> liga direto, sem incomodar de novo.
+    - Já negado (False) -> não pergunta de novo sozinho; respeita a escolha
+      (o usuário pode reativar manualmente em Configurações)."""
+    global mic_permission
+    if mic_permission is None:
+        return request_mic_permission()
+    return bool(mic_permission)
+
+
+def set_mic_permission(value):
+    """Usado pelo interruptor nas Configurações — ação explícita do usuário,
+    por isso não pede confirmação extra."""
+    global mic_permission, wakeword_enabled
+    mic_permission = bool(value)
+    if not mic_permission and wakeword_enabled:
+        # Sem microfone não há como manter a escuta em 2.º plano ligada.
+        wakeword_enabled = False
+        try:
+            assistant.stop_wakeword_listener()
+        except Exception:
+            pass
+        if settings_wakeword_var is not None:
+            settings_wakeword_var.set(False)
+    save_config_state()
+    if mic_permission:
+        set_status("🎙 Microfone autorizado.", GREEN)
+    else:
+        set_status("🎙 Microfone desativado.", TEXT_DIM)
 
 
 def format_clock(now):
@@ -316,14 +384,25 @@ def apply_settings():
     show_seconds = settings_show_seconds_var.get()
     # wakeword
     prev = wakeword_enabled
-    wakeword_enabled = bool(settings_wakeword_var.get())
-    try:
-        if wakeword_enabled and not prev:
-            assistant.start_wakeword_listener(lambda: root.after(0, start_voice_assistant_from_wake))
-        elif not wakeword_enabled and prev:
+    wanted = bool(settings_wakeword_var.get())
+    if wanted and not prev:
+        if mic_access_allowed():
+            wakeword_enabled = True
+            try:
+                assistant.start_wakeword_listener(lambda: root.after(0, start_voice_assistant_from_wake))
+            except Exception:
+                pass
+        else:
+            wakeword_enabled = False
+            settings_wakeword_var.set(False)
+    elif not wanted and prev:
+        wakeword_enabled = False
+        try:
             assistant.stop_wakeword_listener()
-    except Exception:
-        pass
+        except Exception:
+            pass
+    else:
+        wakeword_enabled = wanted
     save_config_state()
     refresh_clock_display()
     set_status("✓ Configurações atualizadas", ACCENT)
@@ -411,6 +490,31 @@ def open_settings_dialog():
         command=apply_settings,
     ).pack(anchor="w", pady=(6, 2))
 
+    # Permissão de microfone (independente do wakeword — controla o botão de voz também)
+    global settings_mic_var
+    settings_mic_var = tk.BooleanVar(value=bool(mic_permission))
+    tk.Checkbutton(
+        frame_inner,
+        text="Permitir uso do microfone",
+        variable=settings_mic_var,
+        font=FONT_LABEL,
+        bg=BG,
+        fg=TEXT,
+        selectcolor=BG2,
+        activebackground=BG,
+        activeforeground=TEXT,
+        command=lambda: set_mic_permission(settings_mic_var.get()),
+    ).pack(anchor="w", pady=(6, 2))
+    tk.Label(
+        frame_inner,
+        text="Necessário para comandos de voz e escuta em 2.º plano.",
+        font=FONT_SMALL,
+        bg=BG,
+        fg=TEXT_DIM,
+        wraplength=260,
+        justify="left",
+    ).pack(anchor="w", pady=(0, 4))
+
     sep(frame_inner)
     tk.Label(frame_inner, text="Som do beep", font=FONT_BIG, bg=BG, fg=TEXT).pack(anchor="w", pady=(8, 6))
     # Radio options for built-in sounds
@@ -473,6 +577,9 @@ def set_voice_button_state(active):
 
 
 def start_voice_assistant():
+    if not mic_access_allowed():
+        return
+
     def _run():
         root.after(0, lambda: set_voice_button_state(True))
         root.after(0, lambda: set_status("🎙 Ouvindo comando...", ACCENT2))
@@ -497,6 +604,9 @@ def start_voice_assistant():
 
 
 def start_voice_assistant_from_wake():
+    if not mic_access_allowed():
+        return
+
     def _run():
         root.after(0, lambda: set_voice_button_state(True))
         root.after(0, lambda: set_status("🎙 Assistente ativado", ACCENT2))
@@ -1336,7 +1446,7 @@ def icon_button(parent, text, command, color=ACCENT):
 
 # ───────────────────────────────── MAIN ───────────────────────────────────────
 def main():
-    global root, status_var, status_label
+    global root, status_var, status_label, wakeword_enabled
 
     root = tk.Tk()
     root.title("RELÓGIO")
@@ -1420,7 +1530,11 @@ def main():
     # ── Wakeword listener: ativa assistente por frase-chave mesmo em segundo plano
     try:
         if wakeword_enabled:
-            assistant.start_wakeword_listener(lambda: root.after(0, start_voice_assistant_from_wake))
+            if mic_access_allowed():
+                assistant.start_wakeword_listener(lambda: root.after(0, start_voice_assistant_from_wake))
+            else:
+                wakeword_enabled = False
+                set_status("🎙 Escuta em 2.º plano desativada (sem permissão de microfone).", TEXT_DIM)
     except Exception:
         pass
 

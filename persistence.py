@@ -68,6 +68,7 @@ def load_config():
             "show_seconds": True,
             "beep_sound": "default",
             "wakeword_enabled": True,
+            "mic_permission": None,
         }
     try:
         with open(path, encoding="utf-8") as handle:
@@ -78,6 +79,7 @@ def load_config():
                 "show_seconds": data.get("show_seconds", True),
                 "beep_sound": data.get("beep_sound", "default"),
                 "wakeword_enabled": data.get("wakeword_enabled", True),
+                "mic_permission": data.get("mic_permission", None),
             }
     except Exception:
         return {
@@ -86,10 +88,12 @@ def load_config():
             "show_seconds": True,
             "beep_sound": "default",
             "wakeword_enabled": True,
+            "mic_permission": None,
         }
 
 
-def save_config(alarm_time, time_format_24h=True, show_seconds=True, beep_sound="default", wakeword_enabled=True):
+def save_config(alarm_time, time_format_24h=True, show_seconds=True, beep_sound="default",
+                wakeword_enabled=True, mic_permission=None):
     path = os.path.join(ensure_data_dir(), CONFIG_FILENAME)
     atomic_write(path, {
         "alarm_time": alarm_time,
@@ -97,6 +101,7 @@ def save_config(alarm_time, time_format_24h=True, show_seconds=True, beep_sound=
         "show_seconds": bool(show_seconds),
         "beep_sound": beep_sound,
         "wakeword_enabled": bool(wakeword_enabled),
+        "mic_permission": mic_permission,
     })
 
 

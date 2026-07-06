@@ -21,7 +21,10 @@ try:
     import sounddevice as sd
     import numpy as np
     SOUNDDEVICE_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):
+    # OSError acontece quando a biblioteca de sistema PortAudio não está instalada
+    # (ex: falta libportaudio2 no Linux) — sem isso o import do sounddevice falha
+    # mesmo com o pacote pip instalado. Tratamos como "sem microfone disponível".
     SOUNDDEVICE_AVAILABLE = False
 
 VOICE_LOCK = threading.Lock()
